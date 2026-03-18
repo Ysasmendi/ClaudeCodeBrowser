@@ -21,12 +21,28 @@ HTTP_HOST = os.environ.get('CLAUDE_BROWSER_HOST', '127.0.0.1')
 HTTP_PORT = int(os.environ.get('CLAUDE_BROWSER_HTTP_PORT', '8765'))
 HTTP_URL = f'http://{HTTP_HOST}:{HTTP_PORT}'
 
+# Auth token - read from env or token file
+AUTH_TOKEN = os.environ.get('CLAUDE_BROWSER_AUTH_TOKEN', '')
+if not AUTH_TOKEN:
+    _token_file = Path.home() / '.claudecodebrowser' / 'auth_token'
+    if _token_file.exists():
+        AUTH_TOKEN = _token_file.read_text().strip()
+
 # Server process reference
 server_process = None
 
 def log(msg):
     """Log to stderr for debugging."""
     print(f"[stdio_wrapper] {msg}", file=sys.stderr, flush=True)
+
+def _reload_auth_token():
+    """Re-read the auth token from the token file (server generates it on startup)."""
+    global AUTH_TOKEN
+    if not AUTH_TOKEN:
+        _token_file = Path.home() / '.claudecodebrowser' / 'auth_token'
+        if _token_file.exists():
+            AUTH_TOKEN = _token_file.read_text().strip()
+            log("Loaded auth token from file")
 
 def start_http_server():
     """Start the HTTP server if not running."""
@@ -38,6 +54,7 @@ def start_http_server():
         with urllib.request.urlopen(req, timeout=2) as resp:
             if resp.status == 200:
                 log("HTTP server already running")
+                _reload_auth_token()
                 return True
     except:
         pass
@@ -64,6 +81,7 @@ def start_http_server():
             with urllib.request.urlopen(req, timeout=2) as resp:
                 if resp.status == 200:
                     log("HTTP server started successfully")
+                    _reload_auth_token()
                     return True
         except:
             pass
@@ -71,10 +89,16 @@ def start_http_server():
     log("Failed to start HTTP server")
     return False
 
+def _auth_headers():
+    """Return auth headers dict if token is available."""
+    if AUTH_TOKEN:
+        return {'Authorization': f'Bearer {AUTH_TOKEN}'}
+    return {}
+
 def get_tools():
     """Fetch available tools from the HTTP server."""
     try:
-        req = urllib.request.Request(f'{HTTP_URL}/mcp/tools')
+        req = urllib.request.Request(f'{HTTP_URL}/mcp/tools', headers=_auth_headers())
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode('utf-8'))
             return data.get('tools', [])
@@ -86,10 +110,12 @@ def call_tool(name, arguments):
     """Call a tool via the HTTP server."""
     try:
         data = json.dumps({'name': name, 'arguments': arguments}).encode('utf-8')
+        headers = {'Content-Type': 'application/json'}
+        headers.update(_auth_headers())
         req = urllib.request.Request(
             f'{HTTP_URL}/mcp/call',
             data=data,
-            headers={'Content-Type': 'application/json'}
+            headers=headers
         )
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read().decode('utf-8'))

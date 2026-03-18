@@ -27,6 +27,13 @@ import urllib.error
 MCP_SERVER_URL = os.environ.get('CLAUDE_BROWSER_URL', 'http://127.0.0.1:8765')
 SCREENSHOTS_DIR = Path.home() / '.claudecodebrowser' / 'screenshots'
 
+# Auth token - read from env or token file
+AUTH_TOKEN = os.environ.get('CLAUDE_BROWSER_AUTH_TOKEN', '')
+if not AUTH_TOKEN:
+    _token_file = Path.home() / '.claudecodebrowser' / 'auth_token'
+    if _token_file.exists():
+        AUTH_TOKEN = _token_file.read_text().strip()
+
 
 @dataclass
 class BrowserAction:
@@ -62,14 +69,18 @@ class BrowserAutomationAgent:
         url = f"{MCP_SERVER_URL}{endpoint}"
 
         try:
+            headers = {'Content-Type': 'application/json'}
+            if AUTH_TOKEN:
+                headers['Authorization'] = f'Bearer {AUTH_TOKEN}'
+
             if data:
                 req = urllib.request.Request(
                     url,
                     data=json.dumps(data).encode('utf-8'),
-                    headers={'Content-Type': 'application/json'}
+                    headers=headers
                 )
             else:
-                req = urllib.request.Request(url)
+                req = urllib.request.Request(url, headers=headers)
 
             with urllib.request.urlopen(req, timeout=30) as response:
                 return json.loads(response.read().decode('utf-8'))

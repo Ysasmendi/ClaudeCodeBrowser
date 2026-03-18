@@ -54,6 +54,13 @@ MCP_SERVER_HOST = os.environ.get('CLAUDE_MCP_HOST', 'localhost')
 MCP_SERVER_PORT = int(os.environ.get('CLAUDE_MCP_PORT', '8765'))
 MCP_SERVER_URL = f'http://{MCP_SERVER_HOST}:{MCP_SERVER_PORT}'
 
+# Auth token - read from env or token file
+AUTH_TOKEN = os.environ.get('CLAUDE_BROWSER_AUTH_TOKEN', '')
+if not AUTH_TOKEN:
+    _token_file = Path.home() / '.claudecodebrowser' / 'auth_token'
+    if _token_file.exists():
+        AUTH_TOKEN = _token_file.read_text().strip()
+
 # Health monitoring settings
 HEALTH_CHECK_INTERVAL = 10  # seconds
 MAX_RESTART_ATTEMPTS = 10
@@ -113,10 +120,14 @@ def forward_to_mcp_server(message):
         url = f'{MCP_SERVER_URL}/browser/command'
         data = json.dumps(message).encode('utf-8')
 
+        headers = {'Content-Type': 'application/json'}
+        if AUTH_TOKEN:
+            headers['Authorization'] = f'Bearer {AUTH_TOKEN}'
+
         req = urllib.request.Request(
             url,
             data=data,
-            headers={'Content-Type': 'application/json'}
+            headers=headers
         )
 
         with urllib.request.urlopen(req, timeout=30) as response:
@@ -402,10 +413,14 @@ def forward_response_to_server(response):
         url = f'{MCP_SERVER_URL}/browser/response'
         data = json.dumps(response).encode('utf-8')
 
+        headers = {'Content-Type': 'application/json'}
+        if AUTH_TOKEN:
+            headers['Authorization'] = f'Bearer {AUTH_TOKEN}'
+
         req = urllib.request.Request(
             url,
             data=data,
-            headers={'Content-Type': 'application/json'}
+            headers=headers
         )
 
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -448,7 +463,10 @@ def poll_for_commands():
     while health_monitor_running:
         try:
             url = f'{MCP_SERVER_URL}/browser/poll'
-            req = urllib.request.Request(url)
+            headers = {}
+            if AUTH_TOKEN:
+                headers['Authorization'] = f'Bearer {AUTH_TOKEN}'
+            req = urllib.request.Request(url, headers=headers)
 
             with urllib.request.urlopen(req, timeout=5) as response:
                 data = json.loads(response.read().decode('utf-8'))

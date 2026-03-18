@@ -44,6 +44,9 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import threading
 import socket
+import secrets
+import hashlib
+import hmac
 
 # Configure logging
 LOG_DIR = Path.home() / '.claudecodebrowser' / 'logs'
@@ -64,6 +67,25 @@ logger = logging.getLogger('ClaudeCodeBrowser.MCPServer')
 HOST = os.environ.get('CLAUDE_BROWSER_HOST', '127.0.0.1')
 HTTP_PORT = int(os.environ.get('CLAUDE_BROWSER_HTTP_PORT', '8765'))
 WS_PORT = int(os.environ.get('CLAUDE_BROWSER_WS_PORT', '8766'))
+
+# Security: Auth token for API requests
+# Auto-generated per session if not set via environment variable.
+# The token is printed at startup so the extension/client can use it.
+AUTH_TOKEN = os.environ.get('CLAUDE_BROWSER_AUTH_TOKEN', '')
+if not AUTH_TOKEN:
+    AUTH_TOKEN = secrets.token_hex(32)
+
+# Security: Allowed CORS origins (localhost only by default)
+ALLOWED_ORIGINS = {
+    f'http://127.0.0.1:{HTTP_PORT}',
+    f'http://localhost:{HTTP_PORT}',
+    'moz-extension://*',   # Firefox extensions
+    'chrome-extension://*', # Chrome extensions
+}
+# Allow overriding via env for advanced users
+_extra_origins = os.environ.get('CLAUDE_BROWSER_ALLOWED_ORIGINS', '')
+if _extra_origins:
+    ALLOWED_ORIGINS.update(o.strip() for o in _extra_origins.split(',') if o.strip())
 
 # Screenshots directory - configurable via environment variable
 # Default to /tmp/claudecodebrowser/screenshots (accessible from any mount point)
@@ -619,22 +641,61 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         logger.info(f"HTTP: {format % args}")
 
+    def _get_cors_origin(self) -> Optional[str]:
+        """Return the Origin header value if it's allowed, else None."""
+        origin = self.headers.get('Origin', '')
+        if not origin:
+            # No Origin header = same-origin or non-browser request (e.g. curl, MCP client).
+            # Allow these since the server is localhost-only.
+            return None
+        for allowed in ALLOWED_ORIGINS:
+            if allowed.endswith('*'):
+                # Prefix match for extension origins (moz-extension://, chrome-extension://)
+                if origin.startswith(allowed[:-1]):
+                    return origin
+            elif origin == allowed:
+                return origin
+        return '__rejected__'
+
+    def _check_auth(self) -> bool:
+        """Validate the Authorization bearer token. Returns True if valid."""
+        auth_header = self.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            token = auth_header[7:]
+            return hmac.compare_digest(token, AUTH_TOKEN)
+        # Also accept token as query param for simple GET requests (e.g. health checks)
+        parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
+        if 'token' in params:
+            return hmac.compare_digest(params['token'][0], AUTH_TOKEN)
+        return False
+
+    def _apply_cors_headers(self):
+        """Add CORS headers to the response. Rejects disallowed origins."""
+        cors_origin = self._get_cors_origin()
+        if cors_origin and cors_origin != '__rejected__':
+            self.send_header('Access-Control-Allow-Origin', cors_origin)
+            self.send_header('Vary', 'Origin')
+        elif cors_origin is None:
+            # No Origin header — omit ACAO entirely (same-origin / non-browser)
+            pass
+        # If __rejected__, we intentionally omit Access-Control-Allow-Origin
+        # so the browser blocks the response.
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+
     def send_json_response(self, data: Dict[str, Any], status: int = 200):
         """Send a JSON response."""
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self._apply_cors_headers()
         self.end_headers()
         self.wfile.write(json.dumps(data).encode('utf-8'))
 
     def do_OPTIONS(self):
         """Handle CORS preflight requests."""
         self.send_response(200)
-        self.send_header('Access-Control-Allow-Origin', '*')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self._apply_cors_headers()
         self.end_headers()
 
     def do_GET(self):
@@ -642,14 +703,21 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
 
         if parsed.path == '/health':
+            # Health check is unauthenticated (no sensitive data)
             self.send_json_response({
                 'status': 'ok',
                 'timestamp': datetime.now().isoformat(),
                 'version': '1.0.0',
                 'browsers_connected': len(connection_manager.browser_connections)
             })
+            return
 
-        elif parsed.path == '/mcp/tools':
+        # All other endpoints require authentication
+        if not self._check_auth():
+            self.send_json_response({'error': 'Unauthorized. Provide Authorization: Bearer <token> header.'}, 401)
+            return
+
+        if parsed.path == '/mcp/tools':
             # Return list of available MCP tools
             tools = [
                 {
@@ -688,6 +756,11 @@ class MCPHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Handle POST requests."""
+        # All POST endpoints require authentication
+        if not self._check_auth():
+            self.send_json_response({'error': 'Unauthorized. Provide Authorization: Bearer <token> header.'}, 401)
+            return
+
         parsed = urlparse(self.path)
         content_length = int(self.headers.get('Content-Length', 0))
         body = self.rfile.read(content_length).decode('utf-8') if content_length > 0 else '{}'
@@ -895,6 +968,14 @@ def run_http_server():
 
 async def websocket_handler(websocket, path):
     """Handle WebSocket connections from browser extensions."""
+    # Authenticate WebSocket connections via query param or first message
+    query = parse_qs(urlparse(str(websocket.request.path if hasattr(websocket, 'request') else path)).query)
+    ws_token = query.get('token', [None])[0]
+    if not ws_token or not hmac.compare_digest(ws_token, AUTH_TOKEN):
+        logger.warning("WebSocket connection rejected: invalid or missing auth token")
+        await websocket.close(4001, "Unauthorized")
+        return
+
     browser_id = f"browser_{id(websocket)}"
     connection_manager.register_browser(browser_id, websocket)
 
@@ -933,6 +1014,12 @@ async def run_websocket_server():
 
 def main():
     """Main entry point."""
+    # Also write token to a well-known file so the extension can read it
+    token_file = Path.home() / '.claudecodebrowser' / 'auth_token'
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(AUTH_TOKEN)
+    token_file.chmod(0o600)  # Owner-only read/write
+
     print(f"""
 ╔══════════════════════════════════════════════════════════════╗
 ║           ClaudeCodeBrowser MCP Server v1.0.0                ║
@@ -941,6 +1028,11 @@ def main():
 ║  WebSocket Server: ws://{HOST}:{WS_PORT:<5}                         ║
 ║  Screenshots:      {str(SCREENSHOTS_DIR):<40} ║
 ║  Logs:             {str(LOG_FILE):<40} ║
+║  Auth Token File:  ~/.claudecodebrowser/auth_token             ║
+╠══════════════════════════════════════════════════════════════╣
+║  SECURITY: All endpoints (except /health) require auth.      ║
+║  Pass token via: Authorization: Bearer <token>               ║
+║  or query param: ?token=<token>                              ║
 ╚══════════════════════════════════════════════════════════════╝
     """)
 
